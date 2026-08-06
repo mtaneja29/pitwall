@@ -12,9 +12,20 @@ on:
     - cron: "*/10 * * * *"
   workflow_dispatch: {}
 
+# A late scheduled tick can overlap the next one; let the newest win.
+concurrency:
+  group: keepalive
+  cancel-in-progress: true
+
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 3   # fail fast instead of hanging 15 min on runner issues
     steps:
       - name: Ping API
-        run: curl --silent --show-error --max-time 90 https://pitwall-9t5c.onrender.com/ || true
+        # Retry a few times so one slow cold-start response doesn't miss the
+        # keepalive; --retry-connrefused covers the instance still booting.
+        run: >
+          curl --silent --show-error --fail
+          --max-time 90 --retry 3 --retry-delay 10 --retry-connrefused
+          https://pitwall-9t5c.onrender.com/ || true
