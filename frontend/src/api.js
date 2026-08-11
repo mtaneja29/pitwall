@@ -1,6 +1,24 @@
-// One place for every backend call. VITE_API_URL (in .env.local) lets you
-// point at a local server during development without touching code.
+// One place for every backend call. Two layers:
+//   1. Static precomputed JSON on the CDN (frontend/public/data/) — instant,
+//      no backend. Covers the races we've pre-generated (see the manifest).
+//   2. The live API — dynamic fallback for anything not precomputed.
+// VITE_API_URL (in .env.local) points the fallback at a local/other backend.
 const API = import.meta.env.VITE_API_URL || "https://pitwall-9t5c.onrender.com";
+
+// Static files live under the site's base path (Vite serves public/ at root).
+const STATIC_BASE = `${import.meta.env.BASE_URL}data`;
+
+// Load the precompute manifest once. It lists which keys exist as static
+// files. Missing or unreadable -> empty sets, so everything falls back to
+// the live API and the app still works with no precomputed data at all.
+const manifestPromise = fetch(`${STATIC_BASE}/manifest.json`)
+  .then((r) => (r.ok ? r.json() : null))
+  .then((m) => ({
+    schedule: new Set(m?.schedule ?? []),
+    drivers: new Set(m?.drivers ?? []),
+    telemetry: new Set(m?.telemetry ?? []),
+  }))
+  .catch(() => ({ schedule: new Set(), drivers: new Set(), telemetry: new Set() }));
 
 async function getJSON(path) {
   const res = await fetch(`${API}${path}`);
@@ -18,18 +36,42 @@ async function getJSON(path) {
   return res.json();
 }
 
+// Static-first: if `key` is in the manifest, fetch the CDN file; otherwise
+// (or if that file 404s) fall through to the live API path.
+async function routed(category, key, staticPath, livePath) {
+  const manifest = await manifestPromise;
+  if (manifest[category].has(key)) {
+    const res = await fetch(`${STATIC_BASE}/${staticPath}`);
+    if (res.ok) return res.json();
+  }
+  return getJSON(livePath);
+}
+
 export const ping = () => getJSON("/");
-export const fetchSchedule = (year) => getJSON(`/schedule?year=${year}`);
+
+export const fetchSchedule = (year) =>
+  routed("schedule", String(year), `schedule/${year}.json`, `/schedule?year=${year}`);
+
 export const fetchDrivers = (year, round, session) =>
-  getJSON(`/drivers?year=${year}&round=${round}&session=${session}`);
+  routed(
+    "drivers",
+    `${year}-${round}-${session}`,
+    `drivers/${year}-${round}-${session}.json`,
+    `/drivers?year=${year}&round=${round}&session=${session}`
+  );
+
 export async function fetchTelemetry(year, round, driver, session) {
+  const key = `${year}-${round}-${session}-${driver}`;
+  const manifest = await manifestPromise;
+  if (manifest.telemetry.has(key)) {
+    const res = await fetch(`${STATIC_BASE}/telemetry/${key}.json`);
+    if (res.ok) return res.json(); // CDN hit — instant, no backend
+  }
+  // Not precomputed: hit the live API, with one retry for cold-start drops.
   const path = `/telemetry?year=${year}&round=${round}&driver=${driver}&session=${session}`;
   try {
     return await getJSON(path);
   } catch (err) {
-    // First-ever load of a race can outlive the proxy's ~100s window; the
-    // server finishes caching it anyway, so one automatic retry after a
-    // short pause usually succeeds without bothering the user.
     if (err.message !== "Failed to fetch") throw err;
     await new Promise((resolve) => setTimeout(resolve, 8000));
     return getJSON(path);
